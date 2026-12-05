@@ -181,6 +181,50 @@ let pyright = try LSPClient(launch: LSPServer.command("pyright-langserver", ["--
 
 ---
 
+## Embedding: pull diagnostics
+
+An app that runs semantic checks in-process can configure the server and pull
+diagnostics instead of waiting for pushed ones to settle:
+
+```swift
+try await client.initialize(
+    rootURI: LSPURI.file(root),
+    initializationOptions: ["swiftPM": ["scratchPath": scratch]],
+    capabilities: LSPClient.pullDiagnosticsCapabilities,   // opt-in
+    timeout: .seconds(60))                                  // throws .blocked instead of hanging
+try await client.initialized()
+// sourcekit-lsp registers pull diagnostics dynamically.
+guard await client.waitForRegistration(method: "textDocument/diagnostic", timeout: .seconds(30)) else { … }
+
+try await client.syncDocument(path: file)
+switch await client.pullDiagnostics(path: file, timeout: .seconds(60)) {
+case .success(let report): …   // .full (items, resultId, relatedDocuments) or .unchanged
+case .timedOut, .cancelled, .serverCancelled, .contentModified, .failed, .connectionClosed, .unsupported: …
+}
+```
+
+Only a `.full` report with no items means "no diagnostics"; every other way the
+request ends is its own case. Around it:
+
+- `didChangeWatchedFiles(_:)` tells the server about saved changes outside the open
+  documents; `waitForDiagnosticRefresh(after:timeout:)` waits for the server's
+  `workspace/diagnostic/refresh` (read `diagnosticRefreshCount` before the change) —
+  pull again after it, as the first pull after an upstream change can be stale.
+- `progressEvents()` streams `window/workDoneProgress/create` tokens and `$/progress`
+  begin/report/end (with the `begin` title carried through); `activeProgress` shows
+  what is in flight. "Preparing current file" ending is the signal that a pull
+  reflects the file's target.
+- Requests sent through `request(_:params:timeout:)` / `sendOwnedRequest(_:params:)`
+  carry ids the client owns: a timeout, task cancellation or `cancelRequest(_:)`
+  sends `$/cancelRequest` so the server can stop, too.
+- `shutdownAndExit(timeout:)` is bounded and also ends the server's descendants
+  (such as the SwiftPM build server, which runs in its own process group).
+
+Current `sourcekit-lsp` ignores `index.indexStorePath`/`indexDatabasePath` in
+`initializationOptions`; index paths come from the build server.
+
+---
+
 ## How it works
 
 The wire format is the one thing people trip over with raw `sourcekit-lsp`: it uses
