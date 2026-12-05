@@ -158,10 +158,9 @@ public actor LSPClient {
     public func start() async {
         guard readTask == nil else { return }
         await rpc.setHandlers(
-            request: { [weak self] method, params in
-                await self?.handleServerRequest(method: method, params: params)
-                return .success(.null)
-            },
+            // Server requests are recorded in the read loop below, in arrival order;
+            // the peer only acknowledges them.
+            request: { _, _ in .success(.null) },
             notification: { [weak self] method, params in
                 await self?.handleNotification(method: method, params: params)
             })
@@ -183,6 +182,9 @@ public actor LSPClient {
                        let outcome = message.replyOutcome {
                         await self?.resolveOwnedReply(key: key, outcome: outcome)
                     } else {
+                        if case .request(let request) = message {
+                            await self?.handleServerRequest(method: request.method, params: request.params)
+                        }
                         await rpc.ingest(message)
                     }
                 }
@@ -873,8 +875,9 @@ public actor LSPClient {
         signalWaiters()
     }
 
-    /// Record what a server-initiated request carries; the peer acknowledges it
-    /// with a null success either way.
+    /// Record what a server-initiated request carries, before later messages are
+    /// processed (so a token's `created` precedes its `begin`); the peer
+    /// acknowledges it with a null success either way.
     private func handleServerRequest(method: String, params: JSONValue?) {
         switch method {
         case "client/registerCapability":
