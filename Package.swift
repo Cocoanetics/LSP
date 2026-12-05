@@ -86,7 +86,12 @@ let package = Package(
         ),
         .testTarget(
             name: "LSPKitTests",
-            dependencies: ["LSPKit"]
+            dependencies: [
+                "LSPKit",
+                // The embedded-client tests script a fake server over a loopback peer.
+                .product(name: "JSONFoundation", package: "JSONFoundation"),
+                .product(name: "JSONRPCPeer", package: "JSONFoundation")
+            ]
         ),
         // Tests the executable's own logic (DTO conversions, progress state, output
         // formatting) — SwiftPM links the `lsp` module into the test bundle.
