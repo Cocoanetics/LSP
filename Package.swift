@@ -12,7 +12,7 @@ import PackageDescription
 // JSON-RPC, and exposes it as a CLI and an MCP server (`lsp` / `lsp mcp`) — the
 // same shape SwiftACP gives ACP.
 //
-// The JSON-RPC stack is **entirely reused** from JSONFoundation 2.1+, which now
+// The JSON-RPC stack is **entirely reused** from JSONFoundation (3.x), which now
 // owns the unified runtime the three sibling projects (SwiftMCP, SwiftACP, LSP)
 // used to hand-roll:
 //
@@ -40,19 +40,23 @@ let package = Package(
         // The unified JSON-RPC runtime: the envelope (`JSONFoundation`), the peer
         // (`JSONRPCPeer`), the `Content-Length` framing codec (`JSONRPCWire`), and
         // the zero-dependency `Foundation.Process` stdio transport (`JSONRPCStdio`).
-        // The runtime API LSPKit uses has been stable since 2.1; the 2.5.0 floor is
-        // for behavior, not API — it fixes the exact stack LSP sits on (spec-valid
-        // `result: null` in the peer's auto-acknowledgements, full batch delivery,
-        // and a cancellation-aware `sendRequest`).
-        // The fine-grained products below are deliberate: the 2.5 `JSONRPC` umbrella
+        // The runtime API LSPKit uses has been stable since 2.1, and the behavior it
+        // relies on (spec-valid `result: null` in the peer's auto-acknowledgements,
+        // full batch delivery, a cancellation-aware `sendRequest`) landed in 2.5.
+        // The 3.1.0 floor is for the graph, not API: 3.x is what SwiftMCP 1.11+ and
+        // embedders such as SwiftAgents require, so a 2.x ceiling here would make
+        // LSPKit unresolvable next to them (3.0's only break is `JSONSchema`, which
+        // LSPKit does not use).
+        // The fine-grained products below are deliberate: the `JSONRPC` umbrella
         // also re-exports the TCP/SSE transports (pulling SwiftCross) that LSPKit
         // never touches.
-        .package(url: "https://github.com/Cocoanetics/JSONFoundation.git", from: "2.5.0"),
+        .package(url: "https://github.com/Cocoanetics/JSONFoundation.git", from: "3.1.0"),
         // The MCP server layer — `@MCPServer`/`@MCPTool` + the stdio and HTTP+SSE
         // transports — the same SwiftMCP that backs SwiftACP's `acpxd`. (Server-only
         // use, but the default `Client` trait must stay on: the `@MCPServer` macro
-        // expands a nested `Client` type that references `MCPServerProxy`.)
-        .package(url: "https://github.com/Cocoanetics/SwiftMCP.git", from: "1.9.0"),
+        // expands a nested `Client` type that references `MCPServerProxy`.) 1.11.0
+        // is the first release on JSONFoundation 3.x.
+        .package(url: "https://github.com/Cocoanetics/SwiftMCP.git", from: "1.11.0"),
         // `serve(over:logger:)` takes a swift-log `Logger`; 1.1.0 is the floor for
         // `StreamLogHandler.standardError`, which `lsp mcp` bootstraps.
         .package(url: "https://github.com/apple/swift-log.git", from: "1.1.0"),
