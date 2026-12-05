@@ -8,7 +8,7 @@ its code intelligence as a **CLI** and an **MCP server** an AI agent can call.
 generalizes. LSP, [ACP](https://github.com/Cocoanetics/SwiftACP), and
 [MCP](https://github.com/Cocoanetics/SwiftMCP) are all JSON-RPC over stdio; they
 differ on exactly **one** axis — LSP uses HTTP-style `Content-Length` header framing
-where ACP/MCP use newline-delimited JSON. JSONFoundation 2.1+ owns the whole stack
+where ACP/MCP use newline-delimited JSON. JSONFoundation 3.x owns the whole stack
 (the peer, both framing codecs, the stdio transport), so LSPKit writes **no**
 transport and **no** peer of its own — just the typed LSP methods on top:
 
