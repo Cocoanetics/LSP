@@ -22,7 +22,26 @@ import JSONRPCWire
 ///   hand).
 ///
 /// So this type is just LSP *semantics*: the lifecycle handshake and the typed
-/// interrogation methods. It mirrors SwiftACP's `ACPAgentConnection`.
+/// interrogation methods. It mirrors SwiftACP's `ACPAgentConnection`. The client
+/// owns the read loop (the peer runs in push mode) so that requests it must be
+/// able to cancel — pull diagnostics, bounded `initialize`/`shutdown`, anything
+/// sent through ``request(_:params:timeout:)`` — carry ids it allocated, which
+/// `$/cancelRequest` can name.
+///
+/// For an embedded client (pull diagnostics instead of push):
+///
+/// ```swift
+/// _ = try await client.initialize(
+///     rootURI: LSPURI.file(projectDir),
+///     initializationOptions: ["backgroundIndexing": true],
+///     capabilities: LSPClient.pullDiagnosticsCapabilities,
+///     timeout: .seconds(60))
+/// try await client.initialized()
+/// guard await client.waitForRegistration(method: "textDocument/diagnostic", timeout: .seconds(30))
+/// else { ... }
+/// try await client.syncDocument(path: file)
+/// switch await client.pullDiagnostics(path: file) { case .success(let report): ... }
+/// ```
 ///
 /// ```swift
 /// let client = try LSPClient(launch: LSPServer.sourceKit())
@@ -35,7 +54,11 @@ import JSONRPCWire
 /// ```
 public actor LSPClient {
     private let rpc: JSONRPCPeer
-    private let transport: ProcessTransport<ContentLengthFraming>
+    private let transport: any JSONRPCMessageTransport
+    /// The server process, when this client launched one (nil for an injected
+    /// transport).
+    private let process: ProcessTransport<ContentLengthFraming>?
+    private var readTask: Task<Void, Never>?
     private var logHandler: (@Sendable (LSPLogMessage) -> Void)?
     private var diagnosticsHandler: (@Sendable (LSPPublishDiagnostics) -> Void)?
     private var progressHandler: (@Sendable (LSPProgress) -> Void)?
@@ -49,16 +72,57 @@ public actor LSPClient {
     /// stream to settle (the semantic pass refines the syntactic one).
     private var diagnosticsPublishCount: [String: Int] = [:]
 
+    /// Requests whose ids this client allocated (string ids, so they never collide
+    /// with the peer's integer ids). A reply is matched here before the peer sees it.
+    private var ownedRequests: [String: OwnedRequest] = [:]
+    private var nextOwnedID = 0
+    /// Capability names from the `initialize` result (static registrations).
+    private var serverCapabilityNames: Set<String> = []
+    /// Dynamic registrations from `client/registerCapability`, by registration id.
+    private var dynamicRegistrations: [String: LSPRegistration] = [:]
+    private var refreshCount = 0
+    /// Live progress per token: its `begin` (title) updated by later `report`s.
+    private var liveProgress: [String: LSPProgress] = [:]
+    private var progressSubscribers: [UUID: AsyncStream<LSPProgressEvent>.Continuation] = [:]
+    private var conditionWaiters: [Int: ConditionWaiter] = [:]
+    private var nextWaiterID = 0
+    private var processExit: ProcessExit?
+    private var isConnectionClosed = false
+
+    private struct OwnedRequest {
+        var method: String
+        var outcome: LSPRequestOutcome<JSONValue>?
+        var continuation: CheckedContinuation<LSPRequestOutcome<JSONValue>, Never>?
+    }
+
+    private struct ConditionWaiter {
+        var isSatisfied: () -> Bool
+        /// Keep waiting after the connection closes (waits on process exit).
+        var outlivesConnection: Bool
+        var continuation: CheckedContinuation<Bool, Never>
+    }
+
     /// Spawn `launch` and build the peer over a `Content-Length`-framed stdio
     /// transport. Throws if the server process can't be launched.
     public init(launch: ProcessLaunch) throws {
-        let transport = try ProcessTransport(launch: launch, framing: ContentLengthFraming())
-        self.transport = transport
-        self.rpc = JSONRPCPeer(transport: transport)
+        let process = try ProcessTransport(launch: launch, framing: ContentLengthFraming())
+        self.process = process
+        self.transport = process
+        self.rpc = JSONRPCPeer(sink: process)
     }
 
-    /// The server's process id (for diagnostics / killing).
-    public var processIdentifier: Int32 { transport.processIdentifier }
+    /// Drive a server over an already-connected transport — an in-process server,
+    /// a socket, or a scripted fake in tests. The client launches nothing, so
+    /// ``processIdentifier`` is 0 and teardown only closes the transport.
+    public init(transport: any JSONRPCMessageTransport) {
+        self.process = nil
+        self.transport = transport
+        self.rpc = JSONRPCPeer(sink: transport)
+    }
+
+    /// The server's process id (for diagnostics / killing), or 0 when the client
+    /// was built over an injected transport.
+    public var processIdentifier: Int32 { process?.processIdentifier ?? 0 }
 
     /// Observe the server's `window/logMessage` notifications (its diagnostics about
     /// itself, distinct from source diagnostics). Install before ``start()`` to catch
@@ -85,29 +149,94 @@ public actor LSPClient {
 
     /// Begin reading inbound messages. Call once, before `initialize`.
     ///
-    /// We install no request handler: the peer then auto-acknowledges every
-    /// server-initiated request (`workspace/configuration`,
-    /// `client/registerCapability`, `window/workDoneProgress/create`, …) with a
-    /// null success — enough to keep `sourcekit-lsp` happy for read-only queries.
+    /// Every server-initiated request is acknowledged with a null success, as the
+    /// spec allows for these. Along the way the client records what the requests
+    /// carry: `client/registerCapability` / `unregisterCapability` (see
+    /// ``registrations``), `window/workDoneProgress/create` (see
+    /// ``progressEvents()``) and `workspace/diagnostic/refresh` (see
+    /// ``waitForDiagnosticRefresh(after:timeout:)``).
     public func start() async {
+        guard readTask == nil else { return }
         await rpc.setHandlers(
-            request: nil,
+            request: { [weak self] method, params in
+                await self?.handleServerRequest(method: method, params: params)
+                return .success(.null)
+            },
             notification: { [weak self] method, params in
                 await self?.handleNotification(method: method, params: params)
             })
-        await rpc.start()
+        if let process {
+            Task { [weak self] in
+                let exit = await process.waitForExit()
+                await self?.recordExit(exit)
+            }
+        }
+        // The client owns the read loop (the peer runs in push mode) so replies to
+        // its own string-id requests are correlated here, and everything else goes
+        // to the peer in arrival order.
+        let stream = transport.makeInboundStream()
+        let rpc = self.rpc
+        readTask = Task { [weak self] in
+            do {
+                for try await message in stream {
+                    if message.isReply, case .string(let key)? = message.id,
+                       let outcome = message.replyOutcome {
+                        await self?.resolveOwnedReply(key: key, outcome: outcome)
+                    } else {
+                        await rpc.ingest(message)
+                    }
+                }
+            } catch {
+                // A read error ends the connection like EOF does.
+            }
+            await self?.handleStreamEnd()
+        }
     }
 
     // MARK: - Lifecycle
 
+    /// Capabilities to merge into `initialize` (its `capabilities:` argument) for
+    /// pull diagnostics: `textDocument/diagnostic` with dynamic registration and
+    /// related documents, `workspace/diagnostic/refresh`, and dynamically
+    /// registered watched files. `sourcekit-lsp` registers pull diagnostics via
+    /// `client/registerCapability` rather than advertising `diagnosticProvider`.
+    ///
+    /// Opt-in because a server that is told the client pulls may stop pushing
+    /// `publishDiagnostics` — which ``diagnostics(forPath:text:prepareIndex:firstPublish:quiet:cap:)``
+    /// relies on.
+    public static let pullDiagnosticsCapabilities: JSONValue = [
+        "textDocument": [
+            "diagnostic": ["dynamicRegistration": true, "relatedDocumentSupport": true]
+        ],
+        "workspace": [
+            "diagnostics": ["refreshSupport": true],
+            "didChangeWatchedFiles": ["dynamicRegistration": true]
+        ]
+    ]
+
     /// `initialize` request → the server's capabilities. `rootURI` should be a real
     /// `file://` URI to the project so the server indexes it (see
     /// ``enclosingProjectRoot(for:)``).
+    ///
+    /// - Parameters:
+    ///   - initializationOptions: Sent as-is as the server-specific
+    ///     `initializationOptions` (for `sourcekit-lsp`: e.g. `swiftPM` scratch
+    ///     path or `backgroundIndexing`). Omitted when `nil`. Note that current
+    ///     `sourcekit-lsp` ignores `index.indexStorePath`/`indexDatabasePath` here —
+    ///     those come from the build server.
+    ///   - capabilities: Client capabilities deep-merged over LSPKit's defaults
+    ///     (objects merge key by key; anything else replaces). See
+    ///     ``pullDiagnosticsCapabilities``.
+    ///   - timeout: When set, a server that doesn't answer within it throws
+    ///     ``LSPClientError/blocked(method:timeout:)`` instead of hanging.
     @discardableResult
     public func initialize(
         rootURI: String?,
         clientName: String = "lspkit",
-        clientVersion: String = LSPKit.version
+        clientVersion: String = LSPKit.version,
+        initializationOptions: JSONValue? = nil,
+        capabilities: JSONValue? = nil,
+        timeout: Duration? = nil
     ) async throws -> LSPInitializeResult {
         // Advertise every `SymbolKind` we understand (the full spec set, 1…26).
         // Without this a strict server assumes the legacy default (1…18) and
@@ -117,27 +246,63 @@ public actor LSPClient {
         let symbolKind: JSONValue = [
             "valueSet": .array(LSPSymbolKind.allCases.map { .integer($0.rawValue) })
         ]
-        let params: JSONValue = [
+        let defaultCapabilities: JSONValue = [
+            "textDocument": [
+                "documentSymbol": [
+                    "hierarchicalDocumentSymbolSupport": true,
+                    "symbolKind": symbolKind
+                ],
+                "hover": ["contentFormat": ["markdown", "plaintext"]],
+                "definition": ["linkSupport": true],
+                "publishDiagnostics": ["relatedInformation": true]
+            ],
+            "workspace": ["symbol": ["symbolKind": symbolKind]],
+            // Opt in to server-initiated work-done progress so `sourcekit-lsp`
+            // creates an indexing token and streams `$/progress` we can render.
+            "window": ["workDoneProgress": true]
+        ]
+        var params: [String: JSONValue] = [
             "processId": .integer(Int(ProcessInfo.processInfo.processIdentifier)),
             "rootUri": rootURI.map { JSONValue.string($0) } ?? .null,
             "clientInfo": ["name": .string(clientName), "version": .string(clientVersion)],
-            "capabilities": [
-                "textDocument": [
-                    "documentSymbol": [
-                        "hierarchicalDocumentSymbolSupport": true,
-                        "symbolKind": symbolKind
-                    ],
-                    "hover": ["contentFormat": ["markdown", "plaintext"]],
-                    "definition": ["linkSupport": true],
-                    "publishDiagnostics": ["relatedInformation": true]
-                ],
-                "workspace": ["symbol": ["symbolKind": symbolKind]],
-                // Opt in to server-initiated work-done progress so `sourcekit-lsp`
-                // creates an indexing token and streams `$/progress` we can render.
-                "window": ["workDoneProgress": true]
-            ]
+            "capabilities": capabilities.map { Self.deepMerge(defaultCapabilities, $0) } ?? defaultCapabilities
         ]
-        return try await request("initialize", params).decoded(LSPInitializeResult.self)
+        if let initializationOptions {
+            params["initializationOptions"] = initializationOptions
+        }
+        let result = try await lifecycleRequest("initialize", .object(params), timeout: timeout)
+            .decoded(LSPInitializeResult.self)
+        serverCapabilityNames = Set(result.capabilityNames)
+        return result
+    }
+
+    /// Objects merge key by key (recursively); any other `overlay` value replaces
+    /// `base`.
+    static func deepMerge(_ base: JSONValue, _ overlay: JSONValue) -> JSONValue {
+        guard case .object(var merged) = base, case .object(let overlayObject) = overlay else {
+            return overlay
+        }
+        for (key, value) in overlayObject {
+            merged[key] = merged[key].map { deepMerge($0, value) } ?? value
+        }
+        return .object(merged)
+    }
+
+    /// A lifecycle request that throws like the peer did (the server's
+    /// ``JSONFoundation/JSONRPCError``, ``JSONRPCPeer/JSONRPCPeerError/closed``,
+    /// `CancellationError`), plus ``LSPClientError/blocked(method:timeout:)`` when
+    /// `timeout` passes without a reply.
+    private func lifecycleRequest(_ method: String, _ params: JSONValue?, timeout: Duration?) async throws -> JSONValue {
+        switch await request(method, params: params, timeout: timeout) {
+        case .success(let value): return value
+        case .timedOut: throw LSPClientError.blocked(method: method, timeout: timeout ?? .zero)
+        case .cancelled: throw CancellationError()
+        case .connectionClosed: throw JSONRPCPeerError.closed
+        case .contentModified: throw JSONRPCError(code: -32801, message: "Content modified")
+        case .serverCancelled: throw JSONRPCError(code: -32802, message: "Server cancelled")
+        case .unsupported: throw JSONRPCError.methodNotFound(method)
+        case .failed(let error): throw error
+        }
     }
 
     /// `initialized` notification — completes the handshake. Required before any
@@ -156,18 +321,46 @@ public actor LSPClient {
         _ = try await request("workspace/synchronize", ["index": .bool(true)])
     }
 
-    /// `shutdown` request then `exit` notification — the orderly teardown — and
-    /// close the transport (terminating the process).
-    public func shutdownAndExit() async {
-        _ = try? await request("shutdown", nil)
-        try? await notify("exit", nil)
-        transport.close()
+    /// ``waitForIndex()`` with a deadline: on timeout (or task cancellation) the
+    /// client sends `$/cancelRequest` for the `workspace/synchronize` it owns, so
+    /// the server can stop the work rather than only the local wait ending.
+    public func waitForIndex(timeout: Duration) async -> LSPRequestOutcome<Void> {
+        await request("workspace/synchronize", params: ["index": .bool(true)], timeout: timeout).map { _ in }
     }
 
-    /// Suspend until the server process exits.
+    /// `shutdown` request then `exit` notification — the orderly teardown — and
+    /// close the transport (terminating the process).
+    ///
+    /// Bounded: `shutdown` gets `timeout` to answer and the process as long again
+    /// to exit, after which it is terminated. With `terminateProcessTree`, the
+    /// server's descendants found at the start of teardown (such as `sourcekit-lsp`'s
+    /// `swift-package experimental-build-server`, which runs in its own process
+    /// group) are then terminated too, group by group, if they outlived it.
+    public func shutdownAndExit(timeout: Duration = .seconds(5), terminateProcessTree: Bool = true) async {
+        let serverPID = processIdentifier
+        let tree = terminateProcessTree && serverPID > 0 ? LSPProcessTree.descendants(of: serverPID) : []
+        if !isConnectionClosed {
+            _ = await request("shutdown", params: nil, timeout: timeout)
+            try? await notify("exit", nil)
+        }
+        if process != nil, processExit == nil {
+            _ = await waitUntil(timeout: timeout, outlivesConnection: true) { self.processExit != nil }
+        }
+        transport.close()
+        await rpc.close()
+        if process != nil, processExit == nil, !(await waitUntil(timeout: .seconds(1), outlivesConnection: true) { self.processExit != nil }) {
+            LSPProcessTree.forceKill(serverPID)
+        }
+        await LSPProcessTree.terminate(tree)
+    }
+
+    /// Suspend until the server process exits. With an injected transport, returns
+    /// a zero exit once the connection closes.
     @discardableResult
     public func waitForExit() async -> ProcessExit {
-        await transport.waitForExit()
+        if let process { return await process.waitForExit() }
+        await readTask?.value
+        return ProcessExit(code: 0, reason: .exit)
     }
 
     // MARK: - Documents
@@ -234,6 +427,14 @@ public actor LSPClient {
             try await didOpen(path: path, text: text)
         }
         return key
+    }
+
+    /// `workspace/didChangeWatchedFiles` — tell the server that files changed on
+    /// disk outside the open documents (a saved edit in another module, a new
+    /// file). Without it, dependents of a saved API change keep their old view.
+    public func didChangeWatchedFiles(_ changes: [LSPFileEvent]) async throws {
+        let events: [JSONValue] = changes.map { ["uri": .string($0.uri), "type": .integer($0.type.rawValue)] }
+        try await notify("workspace/didChangeWatchedFiles", ["changes": .array(events)])
     }
 
     // MARK: - Interrogation
@@ -348,6 +549,260 @@ public actor LSPClient {
         return latestDiagnostics[key] ?? []
     }
 
+    // MARK: - Pull diagnostics
+
+    /// `textDocument/diagnostic` — ask for the diagnostics of an open document
+    /// (open it first with ``syncDocument(path:text:)``). Needs the server to
+    /// support pull diagnostics: initialize with ``pullDiagnosticsCapabilities``
+    /// and, for a server that registers dynamically, await
+    /// ``waitForRegistration(method:timeout:)`` first. Without either this returns
+    /// `.unsupported` and sends nothing.
+    ///
+    /// Only `.success` with a `.full` report and no items means "no diagnostics".
+    /// A deadline, cancellation, a server cancellation or error are separate
+    /// outcomes. A server may still answer from state that is not yet current —
+    /// before the file's target is prepared (see ``progressEvents()``) or before a
+    /// pending ``waitForDiagnosticRefresh(after:timeout:)``.
+    ///
+    /// - Parameters:
+    ///   - previousResultId: The `resultId` of the last report for this document;
+    ///     the server may answer `.unchanged` when nothing changed since.
+    ///   - identifier: The registration's `identifier`; defaults to the one the
+    ///     server registered.
+    ///   - timeout: When it passes, `$/cancelRequest` is sent and `.timedOut` returned.
+    public func pullDiagnostics(
+        path: String, previousResultId: String? = nil, identifier: String? = nil,
+        timeout: Duration? = .seconds(60)
+    ) async -> LSPRequestOutcome<LSPDocumentDiagnosticReport> {
+        let method = "textDocument/diagnostic"
+        let registration = registrations.first { $0.method == method }
+        guard registration != nil || serverCapabilityNames.contains("diagnosticProvider") else {
+            return .unsupported
+        }
+        var params: [String: JSONValue] = ["textDocument": ["uri": .string(LSPURI.file(path))]]
+        if let previousResultId { params["previousResultId"] = .string(previousResultId) }
+        if let identifier = identifier ?? registration?.registerOptions?["identifier"]?.stringValue {
+            params["identifier"] = .string(identifier)
+        }
+        return await request(method, params: .object(params), timeout: timeout)
+            .map { try $0.decoded(LSPDocumentDiagnosticReport.self) }
+    }
+
+    // MARK: - Registrations, refresh, progress
+
+    /// The capabilities the server has registered dynamically and not yet
+    /// unregistered.
+    public var registrations: [LSPRegistration] {
+        dynamicRegistrations.values.sorted { $0.id < $1.id }
+    }
+
+    /// Wait until the server has registered `method` via `client/registerCapability`
+    /// (static capabilities from `initialize` don't count). Returns `false` if
+    /// `timeout` passes first.
+    public func waitForRegistration(method: String, timeout: Duration?) async -> Bool {
+        await waitUntil(timeout: timeout) {
+            self.dynamicRegistrations.values.contains { $0.method == method }
+        }
+    }
+
+    /// How many `workspace/diagnostic/refresh` requests the server has sent so far.
+    /// Read it before a change, then pass it to
+    /// ``waitForDiagnosticRefresh(after:timeout:)``.
+    public var diagnosticRefreshCount: Int { refreshCount }
+
+    /// Wait until the server sends `workspace/diagnostic/refresh` — its signal that
+    /// earlier pull results are stale and the next pull reflects the change —
+    /// more than `count` times in total. Returns `false` if `timeout` passes first.
+    public func waitForDiagnosticRefresh(after count: Int, timeout: Duration?) async -> Bool {
+        await waitUntil(timeout: timeout) { self.refreshCount > count }
+    }
+
+    /// Work-done progress in flight, by token: the `begin` (with its title),
+    /// updated by later `report`s. A token leaves on `end`.
+    public var activeProgress: [String: LSPProgress] { liveProgress }
+
+    /// A stream of `window/workDoneProgress/create` tokens and `$/progress`
+    /// events from now on. Each call returns an independent stream; it finishes
+    /// when the connection closes or the consumer stops iterating. Combine with
+    /// ``activeProgress`` for what began before subscribing.
+    public func progressEvents() -> AsyncStream<LSPProgressEvent> {
+        let (stream, continuation) = AsyncStream<LSPProgressEvent>.makeStream()
+        if isConnectionClosed {
+            continuation.finish()
+            return stream
+        }
+        let id = UUID()
+        progressSubscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeProgressSubscriber(id) }
+        }
+        return stream
+    }
+
+    private func removeProgressSubscriber(_ id: UUID) {
+        progressSubscribers[id] = nil
+    }
+
+    private func publishProgress(_ event: LSPProgressEvent) {
+        for continuation in progressSubscribers.values { continuation.yield(event) }
+    }
+
+    // MARK: - Owned requests
+
+    /// Send `method` with an id this client owns and wait for its outcome. On
+    /// `timeout` or task cancellation the client sends `$/cancelRequest` for the id
+    /// and returns `.timedOut` / `.cancelled`; a reply that arrives later is
+    /// dropped. Never throws: every way the request can end is an outcome.
+    public func request(
+        _ method: String, params: JSONValue?, timeout: Duration?
+    ) async -> LSPRequestOutcome<JSONValue> {
+        let id: LSPRequestID
+        do {
+            id = try sendOwnedRequest(method, params: params)
+        } catch {
+            return .connectionClosed
+        }
+        return await response(to: id, timeout: timeout)
+    }
+
+    /// Send `method` and return its id without waiting, for a caller that wants to
+    /// cancel it explicitly (``cancelRequest(_:)``). Collect the outcome with
+    /// ``response(to:timeout:)``.
+    public func sendOwnedRequest(_ method: String, params: JSONValue?) throws -> LSPRequestID {
+        guard !isConnectionClosed else { throw JSONRPCPeerError.closed }
+        nextOwnedID += 1
+        let key = "lspkit-\(nextOwnedID)"
+        ownedRequests[key] = OwnedRequest(method: method)
+        do {
+            try transport.send(.request(id: .string(key), method: method, params: params))
+        } catch {
+            ownedRequests[key] = nil
+            throw error
+        }
+        return LSPRequestID(key)
+    }
+
+    /// Wait for the outcome of a request sent with ``sendOwnedRequest(_:params:)``.
+    /// Each id's outcome can be collected once; an unknown or already-collected id
+    /// yields `.failed`.
+    public func response(to id: LSPRequestID, timeout: Duration?) async -> LSPRequestOutcome<JSONValue> {
+        let key = id.rawValue
+        guard let entry = ownedRequests[key], entry.continuation == nil else {
+            return .failed(.invalidRequest("Not a pending owned request: \(key)"))
+        }
+        if let outcome = entry.outcome {
+            ownedRequests[key] = nil
+            return outcome
+        }
+        if let timeout {
+            Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                await self?.finishOwned(key: key, with: .timedOut, sendCancel: true)
+            }
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // Cancelled before the continuation was registered: onCancel found
+                // nothing to finish, so finish (and cancel remotely) here.
+                if Task.isCancelled { finishOwned(key: key, with: .cancelled, sendCancel: true) }
+                if let outcome = ownedRequests[key]?.outcome {
+                    ownedRequests[key] = nil
+                    continuation.resume(returning: outcome)
+                    return
+                }
+                guard ownedRequests[key] != nil else {
+                    continuation.resume(returning: .connectionClosed)
+                    return
+                }
+                ownedRequests[key]?.continuation = continuation
+            }
+        } onCancel: {
+            Task { await self.finishOwned(key: key, with: .cancelled, sendCancel: true) }
+        }
+    }
+
+    /// The ids of owned requests that have not been answered yet.
+    public var pendingRequestIDs: [LSPRequestID] {
+        ownedRequests.filter { $0.value.outcome == nil }.keys.sorted().map(LSPRequestID.init)
+    }
+
+    /// Send `$/cancelRequest` for an owned request that is still pending, and
+    /// complete it as `.cancelled`. Returns `false` (and sends nothing) for an id
+    /// this client does not own or that already completed.
+    @discardableResult
+    public func cancelRequest(_ id: LSPRequestID) -> Bool {
+        finishOwned(key: id.rawValue, with: .cancelled, sendCancel: true)
+    }
+
+    /// Complete a pending owned request, unless it already completed.
+    @discardableResult
+    private func finishOwned(key: String, with outcome: LSPRequestOutcome<JSONValue>, sendCancel: Bool) -> Bool {
+        guard var entry = ownedRequests[key], entry.outcome == nil else { return false }
+        if sendCancel {
+            try? transport.send(.notification(method: "$/cancelRequest", params: ["id": .string(key)]))
+        }
+        if let continuation = entry.continuation {
+            ownedRequests[key] = nil
+            continuation.resume(returning: outcome)
+        } else {
+            entry.outcome = outcome
+            ownedRequests[key] = entry
+        }
+        return true
+    }
+
+    private func resolveOwnedReply(key: String, outcome: Result<JSONValue?, JSONRPCError>) {
+        switch outcome {
+        case .success(let value):
+            finishOwned(key: key, with: .success(value ?? .null), sendCancel: false)
+        case .failure(let error):
+            finishOwned(key: key, with: .failure(error), sendCancel: false)
+        }
+    }
+
+    // MARK: - Waiting
+
+    /// Suspend until `isSatisfied` holds (re-checked whenever server-driven state
+    /// changes), `timeout` passes, the connection closes (unless
+    /// `outlivesConnection`), or the task is cancelled. Returns whether it held.
+    private func waitUntil(
+        timeout: Duration?, outlivesConnection: Bool = false, _ isSatisfied: @escaping () -> Bool
+    ) async -> Bool {
+        if isSatisfied() { return true }
+        if isConnectionClosed && !outlivesConnection { return false }
+        nextWaiterID += 1
+        let id = nextWaiterID
+        if let timeout {
+            Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                await self?.resolveWaiter(id, false)
+            }
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                conditionWaiters[id] = ConditionWaiter(
+                    isSatisfied: isSatisfied, outlivesConnection: outlivesConnection, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.resolveWaiter(id, false) }
+        }
+    }
+
+    private func resolveWaiter(_ id: Int, _ result: Bool) {
+        conditionWaiters.removeValue(forKey: id)?.continuation.resume(returning: result)
+    }
+
+    /// Re-check every waiter after a state change.
+    private func signalWaiters() {
+        for (id, waiter) in conditionWaiters where waiter.isSatisfied() {
+            resolveWaiter(id, true)
+        }
+    }
+
     /// A normalized filesystem-path key so `file://` URIs and plain paths that point
     /// at the same file collapse to one document identity.
     static func documentKey(_ pathOrURI: String) -> String {
@@ -398,9 +853,71 @@ public actor LSPClient {
         case "$/progress":
             if let params, let progress = try? params.decoded(LSPProgress.self) {
                 progressHandler?(progress)
+                trackProgress(progress)
             }
         default:
             break // telemetry, etc. — ignored.
+        }
+    }
+
+    private func trackProgress(_ progress: LSPProgress) {
+        var event = progress
+        if event.title == nil { event.title = liveProgress[progress.token]?.title }
+        switch progress.stage {
+        case .begin, .report:
+            liveProgress[progress.token] = event
+        case .end:
+            liveProgress[progress.token] = nil
+        }
+        publishProgress(.progress(event))
+        signalWaiters()
+    }
+
+    /// Record what a server-initiated request carries; the peer acknowledges it
+    /// with a null success either way.
+    private func handleServerRequest(method: String, params: JSONValue?) {
+        switch method {
+        case "client/registerCapability":
+            let registrations = (try? params?["registrations"]?.decoded([LSPRegistration].self)) ?? []
+            for registration in registrations { dynamicRegistrations[registration.id] = registration }
+        case "client/unregisterCapability":
+            // The spec's field name is misspelled (`unregisterations`); accept both.
+            let list = params?["unregisterations"] ?? params?["unregistrations"]
+            for item in list?.arrayValue ?? [] {
+                if let id = item["id"]?.stringValue { dynamicRegistrations[id] = nil }
+            }
+        case "window/workDoneProgress/create":
+            if let token = params?["token"] {
+                let text = token.stringValue ?? token.intValue.map(String.init) ?? "\(token)"
+                publishProgress(.created(token: text))
+            }
+        case "workspace/diagnostic/refresh":
+            refreshCount += 1
+        default:
+            break
+        }
+        signalWaiters()
+    }
+
+    private func recordExit(_ exit: ProcessExit) {
+        processExit = exit
+        signalWaiters()
+    }
+
+    /// The server's output ended (EOF / exit / read error): fail everything still
+    /// waiting on it.
+    private func handleStreamEnd() async {
+        isConnectionClosed = true
+        transport.close()
+        await rpc.close()
+        for key in Array(ownedRequests.keys) {
+            finishOwned(key: key, with: .connectionClosed, sendCancel: false)
+        }
+        for continuation in progressSubscribers.values { continuation.finish() }
+        progressSubscribers = [:]
+        signalWaiters()
+        for (id, waiter) in conditionWaiters where !waiter.outlivesConnection {
+            resolveWaiter(id, false)
         }
     }
 }
