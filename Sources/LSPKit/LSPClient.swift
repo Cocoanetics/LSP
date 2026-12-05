@@ -78,6 +78,8 @@ public actor LSPClient {
     private var nextOwnedID = 0
     /// Capability names from the `initialize` result (static registrations).
     private var serverCapabilityNames: Set<String> = []
+    /// The static `diagnosticProvider` options from `initialize` (its `identifier`).
+    private var staticDiagnosticOptions: JSONValue?
     /// Dynamic registrations from `client/registerCapability`, by registration id.
     private var dynamicRegistrations: [String: LSPRegistration] = [:]
     private var refreshCount = 0
@@ -272,9 +274,10 @@ public actor LSPClient {
         if let initializationOptions {
             params["initializationOptions"] = initializationOptions
         }
-        let result = try await lifecycleRequest("initialize", .object(params), timeout: timeout)
-            .decoded(LSPInitializeResult.self)
+        let raw = try await lifecycleRequest("initialize", .object(params), timeout: timeout)
+        let result = try raw.decoded(LSPInitializeResult.self)
         serverCapabilityNames = Set(result.capabilityNames)
+        staticDiagnosticOptions = raw["capabilities"]?["diagnosticProvider"]
         return result
     }
 
@@ -568,8 +571,8 @@ public actor LSPClient {
     /// - Parameters:
     ///   - previousResultId: The `resultId` of the last report for this document;
     ///     the server may answer `.unchanged` when nothing changed since.
-    ///   - identifier: The registration's `identifier`; defaults to the one the
-    ///     server registered.
+    ///   - identifier: The provider's `identifier`; defaults to the one the server
+    ///     registered dynamically, else the one in its static `diagnosticProvider`.
     ///   - timeout: When it passes, `$/cancelRequest` is sent and `.timedOut` returned.
     public func pullDiagnostics(
         path: String, previousResultId: String? = nil, identifier: String? = nil,
@@ -580,7 +583,9 @@ public actor LSPClient {
         let registration = registrations.first { $0.method == method }
         var params: [String: JSONValue] = ["textDocument": ["uri": .string(LSPURI.file(path))]]
         if let previousResultId { params["previousResultId"] = .string(previousResultId) }
-        if let identifier = identifier ?? registration?.registerOptions?["identifier"]?.stringValue {
+        let registeredIdentifier = registration?.registerOptions?["identifier"]?.stringValue
+            ?? staticDiagnosticOptions?["identifier"]?.stringValue
+        if let identifier = identifier ?? registeredIdentifier {
             params["identifier"] = .string(identifier)
         }
         return await request(method, params: .object(params), timeout: timeout)

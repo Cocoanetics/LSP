@@ -90,9 +90,11 @@ import Testing
     }
 
     @Test func staticDiagnosticProviderNeedsNoRegistration() async throws {
-        let (client, _) = await makeClient { message in
+        let (client, server) = await makeClient { message in
             switch message.method {
-            case "initialize": return [reply(to: message, ["capabilities": ["diagnosticProvider": ["interFileDependencies": true]]])]
+            case "initialize":
+                let provider: JSONValue = ["identifier": "swift", "interFileDependencies": true]
+                return [reply(to: message, ["capabilities": ["diagnosticProvider": provider]])]
             case "textDocument/diagnostic": return [reply(to: message, ["kind": "full", "items": []])]
             default: return []
             }
@@ -101,6 +103,9 @@ import Testing
         #expect(await client.waitForPullDiagnostics(timeout: .milliseconds(10)))
         #expect(await client.registrations.isEmpty)
         #expect(await client.pullDiagnostics(path: "/tmp/A.swift").value?.kind == .full)
+        // The static provider's identifier selects it, as a registered one would.
+        let params = try #require(await server.received(method: "textDocument/diagnostic").first?.params)
+        #expect(params["identifier"] == "swift")
     }
 
     @Test func cleanReportIsTheOnlyEmptySuccess() async throws {
@@ -143,13 +148,18 @@ import Testing
         #expect(await server.cancelledIDs().isEmpty)
     }
 
-    @Test func malformedReportFails() async throws {
+    @Test(arguments: [
+        ["kind": "unchanged"],                  // unchanged without resultId
+        ["kind": "full"],                       // full without items
+        ["kind": "full", "items": .null]        // full with null items
+    ] as [JSONValue])
+    func malformedReportFails(_ report: JSONValue) async throws {
         let (client, server) = await makeInitializedClient { message in
-            message.method == "textDocument/diagnostic" ? [reply(to: message, ["kind": "unchanged"])] : []
+            message.method == "textDocument/diagnostic" ? [reply(to: message, report)] : []
         }
         try await register(server, client)
         guard case .failed = await client.pullDiagnostics(path: "/tmp/A.swift")
-        else { Issue.record("expected .failed for an unchanged report without resultId"); return }
+        else { Issue.record("expected .failed for malformed report \(report)"); return }
     }
 
     @Test func silentPullTimesOutAndSendsCancelRequest() async throws {

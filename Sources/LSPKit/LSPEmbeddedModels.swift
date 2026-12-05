@@ -156,7 +156,13 @@ extension LSPDocumentDiagnosticReport: Decodable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.kind = try container.decode(Kind.self, forKey: .kind)
         self.resultId = try container.decodeIfPresent(String.self, forKey: .resultId)
-        self.items = try container.decodeIfPresent([LSPDiagnostic].self, forKey: .items) ?? []
+        // A full report must list its items (an empty array is the clean answer);
+        // a missing or null array is malformed, not "no diagnostics".
+        if kind == .full {
+            self.items = try container.decode([LSPDiagnostic].self, forKey: .items)
+        } else {
+            self.items = try container.decodeIfPresent([LSPDiagnostic].self, forKey: .items) ?? []
+        }
         self.relatedDocuments = try container.decodeIfPresent(
             [String: LSPDocumentDiagnosticReport].self, forKey: .relatedDocuments) ?? [:]
         if kind == .unchanged && resultId == nil {
