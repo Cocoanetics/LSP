@@ -37,7 +37,7 @@ import JSONRPCWire
 ///     capabilities: LSPClient.pullDiagnosticsCapabilities,
 ///     timeout: .seconds(60))
 /// try await client.initialized()
-/// guard await client.waitForRegistration(method: "textDocument/diagnostic", timeout: .seconds(30))
+/// guard await client.waitForPullDiagnostics(timeout: .seconds(30))
 /// else { ... }
 /// try await client.syncDocument(path: file)
 /// switch await client.pullDiagnostics(path: file) { case .success(let report): ... }
@@ -556,9 +556,8 @@ public actor LSPClient {
     /// `textDocument/diagnostic` — ask for the diagnostics of an open document
     /// (open it first with ``syncDocument(path:text:)``). Needs the server to
     /// support pull diagnostics: initialize with ``pullDiagnosticsCapabilities``
-    /// and, for a server that registers dynamically, await
-    /// ``waitForRegistration(method:timeout:)`` first. Without either this returns
-    /// `.unsupported` and sends nothing.
+    /// and await ``waitForPullDiagnostics(timeout:)`` first. Without support this
+    /// returns `.unsupported` and sends nothing.
     ///
     /// Only `.success` with a `.full` report and no items means "no diagnostics".
     /// A deadline, cancellation, a server cancellation or error are separate
@@ -577,10 +576,8 @@ public actor LSPClient {
         timeout: Duration? = .seconds(60)
     ) async -> LSPRequestOutcome<LSPDocumentDiagnosticReport> {
         let method = "textDocument/diagnostic"
+        guard supportsPullDiagnostics else { return .unsupported }
         let registration = registrations.first { $0.method == method }
-        guard registration != nil || serverCapabilityNames.contains("diagnosticProvider") else {
-            return .unsupported
-        }
         var params: [String: JSONValue] = ["textDocument": ["uri": .string(LSPURI.file(path))]]
         if let previousResultId { params["previousResultId"] = .string(previousResultId) }
         if let identifier = identifier ?? registration?.registerOptions?["identifier"]?.stringValue {
@@ -605,6 +602,21 @@ public actor LSPClient {
         await waitUntil(timeout: timeout) {
             self.dynamicRegistrations.values.contains { $0.method == method }
         }
+    }
+
+    /// Whether the server takes `textDocument/diagnostic`: it advertised
+    /// `diagnosticProvider` in `initialize` or registered the method dynamically.
+    public var supportsPullDiagnostics: Bool {
+        serverCapabilityNames.contains("diagnosticProvider")
+            || dynamicRegistrations.values.contains { $0.method == "textDocument/diagnostic" }
+    }
+
+    /// Wait until ``supportsPullDiagnostics`` holds. Servers differ: some
+    /// advertise pull diagnostics statically, `sourcekit-lsp` may register them
+    /// via `client/registerCapability` after `initialized`. Returns `false` if
+    /// `timeout` passes first.
+    public func waitForPullDiagnostics(timeout: Duration?) async -> Bool {
+        await waitUntil(timeout: timeout) { self.supportsPullDiagnostics }
     }
 
     /// How many `workspace/diagnostic/refresh` requests the server has sent so far.

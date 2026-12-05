@@ -193,8 +193,8 @@ try await client.initialize(
     capabilities: LSPClient.pullDiagnosticsCapabilities,   // opt-in
     timeout: .seconds(60))                                  // throws .blocked instead of hanging
 try await client.initialized()
-// sourcekit-lsp registers pull diagnostics dynamically.
-guard await client.waitForRegistration(method: "textDocument/diagnostic", timeout: .seconds(30)) else { … }
+// Advertised in `initialize` or registered later via client/registerCapability.
+guard await client.waitForPullDiagnostics(timeout: .seconds(30)) else { … }
 
 try await client.syncDocument(path: file)
 switch await client.pullDiagnostics(path: file, timeout: .seconds(60)) {

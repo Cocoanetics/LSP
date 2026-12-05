@@ -55,6 +55,7 @@ import Testing
 
     @Test func pullIsUnsupportedWithoutRegistration() async throws {
         let (client, server) = await makeInitializedClient { _ in [] }
+        #expect(await client.waitForPullDiagnostics(timeout: .milliseconds(50)) == false)
         let outcome = await client.pullDiagnostics(path: "/tmp/A.swift")
         guard case .unsupported = outcome else { Issue.record("expected .unsupported, got \(outcome)"); return }
         #expect(await server.received(method: "textDocument/diagnostic").isEmpty)
@@ -86,6 +87,20 @@ import Testing
         #expect(params["textDocument"]?["uri"] == .string(LSPURI.file("/tmp/A.swift")))
         // The registration request was acknowledged.
         #expect(await server.replies().contains { $0.id == 1 && $0.isResponse })
+    }
+
+    @Test func staticDiagnosticProviderNeedsNoRegistration() async throws {
+        let (client, _) = await makeClient { message in
+            switch message.method {
+            case "initialize": return [reply(to: message, ["capabilities": ["diagnosticProvider": ["interFileDependencies": true]]])]
+            case "textDocument/diagnostic": return [reply(to: message, ["kind": "full", "items": []])]
+            default: return []
+            }
+        }
+        try await client.initialize(rootURI: nil, capabilities: LSPClient.pullDiagnosticsCapabilities)
+        #expect(await client.waitForPullDiagnostics(timeout: .milliseconds(10)))
+        #expect(await client.registrations.isEmpty)
+        #expect(await client.pullDiagnostics(path: "/tmp/A.swift").value?.kind == .full)
     }
 
     @Test func cleanReportIsTheOnlyEmptySuccess() async throws {
@@ -392,6 +407,7 @@ private func register(_ server: FakeLSPServer, _ client: LSPClient) async throws
         ]]
     ]))
     #expect(await client.waitForRegistration(method: "textDocument/diagnostic", timeout: .seconds(10)))
+    #expect(await client.supportsPullDiagnostics)
 }
 
 private func reply(to message: JSONRPCMessage, _ result: JSONValue) -> JSONRPCMessage {
