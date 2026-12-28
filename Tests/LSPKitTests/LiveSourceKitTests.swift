@@ -36,10 +36,33 @@ import Testing
         do {
             await client.start()
 
-            let initialize = try await client.initialize(rootURI: LSPURI.file(root))
+            let initialize = try await client.initialize(
+                rootURI: LSPURI.file(root),
+                sourceKitOptions: .init(
+                    swiftPM: .init(scratchPath: root + "/scratch"), backgroundIndexing: false,
+                    experimentalFeatures: ["sourcekit-options-request"]), timeout: .seconds(60))
             #expect(initialize.capabilityNames.contains("documentSymbolProvider"))
 
             try await client.initialized()
+            // Probe before didOpen: this workspace request does not need an open
+            // document. Old toolchains must remain explicitly unsupported.
+            let evidence = await client.sourceKitOptions(
+                path: file, allowFallbackSettings: false, timeout: .seconds(60))
+            switch evidence {
+            case .success(let settings):
+                #expect(!settings.compilerArguments.isEmpty)
+                print("Live SourceKit settings: \(settings.kind), didPrepareTarget=\(String(describing: settings.didPrepareTarget))")
+                // A real server may return fallback settings even when fallback
+                // was disallowed (e.g. no build target). Preserve that evidence;
+                // never promote a successful reply to normal/prepared readiness.
+                if settings.kind == .fallback {
+                    #expect(settings.didPrepareTarget == nil)
+                }
+            case .unsupported:
+                print("Live SourceKit settings: unsupported; readiness unknown")
+            default:
+                Issue.record("Unexpected SourceKit settings outcome: \(evidence)")
+            }
             try await client.didOpen(path: file)
 
             let symbols = try await client.documentSymbol(path: file)

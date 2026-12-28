@@ -277,3 +277,35 @@ probe.py              the throwaway reference wire flow (Python)
 ## License
 
 BSD 2-Clause. See [LICENSE](LICENSE).
+
+Embedded checks can request SourceKit-LSP's experimental per-document compiler
+settings independently of diagnostics or work-done progress:
+
+```swift
+_ = try await client.initialize(
+    rootURI: LSPURI.file(projectDir),
+    sourceKitOptions: .init(
+        swiftPM: .init(scratchPath: isolatedScratchPath),
+        experimentalFeatures: ["sourcekit-options-request"]))
+try await client.initialized()
+let evidence = await client.sourceKitOptions(path: file, prepareTarget: true)
+switch evidence {
+case .success(let settings):
+    // Normal settings plus a non-nil didPrepareTarget provide target evidence.
+    // false means already up to date; true means prepared during this request.
+    print(settings.kind, settings.didPrepareTarget as Any)
+case .unsupported:
+    print("This toolchain does not support the request; readiness unknown")
+default:
+    print("No settings evidence; readiness unknown")
+}
+```
+
+This explicit request probes the modern method and retries the legacy
+`workspace/_sourceKitOptions` only on MethodNotFound, with one timeout budget.
+The feature is experimental and toolchain-dependent. Fallback settings, absent
+preparation evidence, malformed replies, cancellation and timeouts all leave
+readiness unknown. An empty diagnostic report or missing preparation progress
+alone does not establish target readiness. `allowFallbackSettings: false` asks
+the server to wait for build-server settings; keep a bounded request timeout.
+The raw JSON initialization API remains available for additional options.

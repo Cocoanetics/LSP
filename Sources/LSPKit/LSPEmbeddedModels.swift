@@ -26,7 +26,8 @@ public enum LSPRequestOutcome<Value: Sendable>: Sendable {
     /// The server answered.
     case success(Value)
     /// The server neither advertised nor dynamically registered the method, so the
-    /// request was not sent.
+    /// request was not sent. SourceKit extension probes also return this when
+    /// both modern and legacy method names receive MethodNotFound.
     case unsupported
     /// No reply arrived before the deadline. The client sent `$/cancelRequest`
     /// and released the request; a late reply is dropped.

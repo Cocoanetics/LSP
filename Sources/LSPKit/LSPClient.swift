@@ -281,6 +281,51 @@ public actor LSPClient {
         return result
     }
 
+    /// Initialize SourceKit-LSP with typed server options. The raw JSON overload
+    /// remains available for other servers and additional SourceKit options.
+    @discardableResult
+    public func initialize(
+        rootURI: String?, sourceKitOptions: LSPSourceKitInitializationOptions,
+        clientName: String = "lspkit", clientVersion: String = LSPKit.version,
+        capabilities: JSONValue? = nil, timeout: Duration? = nil
+    ) async throws -> LSPInitializeResult {
+        try await initialize(
+            rootURI: rootURI, clientName: clientName, clientVersion: clientVersion,
+            initializationOptions: sourceKitOptions.jsonValue, capabilities: capabilities, timeout: timeout)
+    }
+
+    /// Retrieve per-document compiler settings, optionally ensuring the target
+    /// is prepared. The document need not be open. Requires SourceKit-LSP's
+    /// experimental `sourcekit-options-request` feature (opt in at initialization).
+    /// This explicit call probes support; no progress or diagnostic report is
+    /// used to infer readiness. Unsupported, fallback, missing preparation and
+    /// all failure outcomes leave readiness unknown.
+    ///
+    /// The modern method is tried first; only MethodNotFound retries the legacy
+    /// `workspace/_sourceKitOptions` spelling. Both share one timeout budget.
+    public func sourceKitOptions(
+        path: String, target: String? = nil, prepareTarget: Bool = true,
+        allowFallbackSettings: Bool = true, timeout: Duration? = .seconds(60)
+    ) async -> LSPRequestOutcome<LSPSourceKitOptions> {
+        var params: [String: JSONValue] = [
+            "textDocument": ["uri": .string(LSPURI.file(path))],
+            "prepareTarget": .bool(prepareTarget),
+            "allowFallbackSettings": .bool(allowFallbackSettings)
+        ]
+        if let target { params["target"] = .string(target) }
+        let deadline = timeout.map { ContinuousClock.now + $0 }
+        var outcome = await request(
+            "sourcekit/workspace/sourceKitOptions", params: .object(params), timeout: timeout)
+        if case .failed(let error) = outcome, error.code == -32601 {
+            if Task.isCancelled { return .cancelled }
+            let remaining = deadline.map { ContinuousClock.now.duration(to: $0) }
+            if let remaining, remaining <= .zero { return .timedOut }
+            outcome = await request("workspace/_sourceKitOptions", params: .object(params), timeout: remaining)
+        }
+        if case .failed(let error) = outcome, error.code == -32601 { return .unsupported }
+        return outcome.map { try $0.decoded(LSPSourceKitOptions.self) }
+    }
+
     /// Objects merge key by key (recursively); any other `overlay` value replaces
     /// `base`.
     static func deepMerge(_ base: JSONValue, _ overlay: JSONValue) -> JSONValue {
@@ -565,7 +610,7 @@ public actor LSPClient {
     /// Only `.success` with a `.full` report and no items means "no diagnostics".
     /// A deadline, cancellation, a server cancellation or error are separate
     /// outcomes. A server may still answer from state that is not yet current —
-    /// before the file's target is prepared (see ``progressEvents()``) or before a
+    /// before the file's target is prepared (see ``sourceKitOptions(path:target:prepareTarget:allowFallbackSettings:timeout:)``) or before a
     /// pending ``waitForDiagnosticRefresh(after:timeout:)``.
     ///
     /// - Parameters:
