@@ -51,6 +51,114 @@ import Testing
         #expect(await eventually { await server.cancelledIDs() == [initializeID] })
     }
 
+    @Test func typedSourceKitInitialization() async throws {
+        let (client, server) = await makeClient { message in
+            [reply(to: message, ["capabilities": [:]])]
+        }
+        try await client.initialize(rootURI: nil, sourceKitOptions: .init(
+            swiftPM: .init(scratchPath: "/tmp/isolated"), backgroundIndexing: false,
+            buildSettingsTimeout: 750, experimentalFeatures: ["sourcekit-options-request"]))
+        let params = try #require(await server.received(method: "initialize").first?.params)
+        #expect(params["initializationOptions"] == [
+            "swiftPM": ["scratchPath": "/tmp/isolated"], "backgroundIndexing": false,
+            "buildSettingsTimeout": 750, "experimentalFeatures": ["sourcekit-options-request"]
+        ])
+        #expect(LSPSourceKitInitializationOptions().jsonValue == .object([:]))
+    }
+
+    @Test(arguments: ["normal", "fallback"], [true, false])
+    func sourceKitSettingsPreserveEvidence(kind: String, prepared: Bool) async throws {
+        let (client, server) = await makeInitializedClient { message in
+            guard message.method == "sourcekit/workspace/sourceKitOptions" else { return [] }
+            return [reply(to: message, [
+                "compilerArguments": ["-module-name", "Demo"], "workingDirectory": "/tmp",
+                "kind": .string(kind), "didPrepareTarget": .bool(prepared), "data": ["opaque": 1]
+            ])]
+        }
+        let outcome = await client.sourceKitOptions(path: "/tmp/A B.swift", target: "bsp://demo")
+        let settings = try #require(outcome.value)
+        #expect(settings.kind.rawValue == kind)
+        #expect(settings.didPrepareTarget == prepared)
+        #expect(settings.compilerArguments == ["-module-name", "Demo"])
+        #expect(settings.workingDirectory == "/tmp")
+        #expect(settings.data == ["opaque": 1])
+        let params = try #require(await server.received(method: "sourcekit/workspace/sourceKitOptions").first?.params)
+        #expect(params == [
+            "textDocument": ["uri": .string(LSPURI.file("/tmp/A B.swift"))],
+            "target": "bsp://demo", "prepareTarget": true, "allowFallbackSettings": true
+        ])
+        #expect(await server.received(method: "workspace/_sourceKitOptions").isEmpty)
+    }
+
+    @Test func sourceKitLegacyAndMissingPreparation() async throws {
+        let (client, server) = await makeInitializedClient { message in
+            switch message.method {
+            case "sourcekit/workspace/sourceKitOptions":
+                return [.errorResponse(id: message.id ?? 0, error: .methodNotFound(message.method ?? ""))]
+            case "workspace/_sourceKitOptions":
+                return [reply(to: message, ["compilerArguments": [], "kind": "normal"])]
+            default: return []
+            }
+        }
+        let settings = try #require(await client.sourceKitOptions(
+            path: "/tmp/A.swift", prepareTarget: false, allowFallbackSettings: false).value)
+        #expect(settings.didPrepareTarget == nil)
+        let params = try #require(await server.received(method: "workspace/_sourceKitOptions").first?.params)
+        #expect(params["target"] == nil)
+        #expect(params["prepareTarget"] == false)
+        #expect(params["allowFallbackSettings"] == false)
+    }
+
+    @Test func sourceKitUnsupportedToolchain() async {
+        let (client, server) = await makeInitializedClient { message in
+            [.errorResponse(id: message.id ?? 0, error: .methodNotFound(message.method ?? ""))]
+        }
+        let outcome = await client.sourceKitOptions(path: "/tmp/A.swift")
+        guard case .unsupported = outcome else { Issue.record("expected unsupported"); return }
+        #expect(await server.received(method: "workspace/_sourceKitOptions").count == 1)
+    }
+
+    @Test func sourceKitTimeoutCancelsWithoutLegacyRetry() async throws {
+        let (client, server) = await makeInitializedClient { _ in [] }
+        let outcome = await client.sourceKitOptions(path: "/tmp/A.swift", timeout: .milliseconds(50))
+        guard case .timedOut = outcome else { Issue.record("expected timeout"); return }
+        let id = try #require(await server.received(method: "sourcekit/workspace/sourceKitOptions").first?.id)
+        #expect(await eventually { await server.cancelledIDs().contains(id) })
+        #expect(await server.received(method: "workspace/_sourceKitOptions").isEmpty)
+    }
+
+    @Test(arguments: [-32800, -32801, -32802, -32603])
+    func sourceKitErrorsDoNotRetryLegacy(code: Int) async {
+        let (client, server) = await makeInitializedClient { message in
+            [.errorResponse(id: message.id ?? 0, error: .init(code: code, message: "error"))]
+        }
+        let outcome = await client.sourceKitOptions(path: "/tmp/A.swift")
+        switch (code, outcome) {
+        case (-32800, .cancelled), (-32801, .contentModified), (-32802, .serverCancelled): break
+        case (-32603, .failed(let error)): #expect(error.code == code)
+        default: Issue.record("unexpected outcome: \(outcome)")
+        }
+        #expect(await server.received(method: "workspace/_sourceKitOptions").isEmpty)
+    }
+
+    @Test func sourceKitCallerCancellation() async {
+        let (client, server) = await makeInitializedClient { _ in [] }
+        let task = Task { await client.sourceKitOptions(path: "/tmp/A.swift") }
+        #expect(await eventually { await client.pendingRequestIDs.count == 1 })
+        task.cancel()
+        guard case .cancelled = await task.value else { Issue.record("expected cancelled"); return }
+        #expect(await eventually { await server.cancelledIDs().count == 1 })
+        #expect(await server.received(method: "workspace/_sourceKitOptions").isEmpty)
+    }
+
+    @Test(arguments: [JSONValue.null, ["compilerArguments": [], "kind": "future"], ["kind": "normal"]])
+    func sourceKitMalformedRepliesStayUnknown(response: JSONValue) async {
+        let (client, server) = await makeInitializedClient { message in [reply(to: message, response)] }
+        let outcome = await client.sourceKitOptions(path: "/tmp/A.swift")
+        guard case .failed = outcome else { Issue.record("expected malformed reply failure"); return }
+        #expect(await server.received(method: "workspace/_sourceKitOptions").isEmpty)
+    }
+
     // MARK: Pull diagnostics
 
     @Test func pullIsUnsupportedWithoutRegistration() async throws {
